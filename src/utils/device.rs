@@ -1,9 +1,10 @@
 use ocl::core::{DeviceInfo as OclInfo, DeviceInfoResult};
-use ocl::{Device, Platform};
+use ocl::{flags::DeviceType, Device, Platform};
 
 pub struct DeviceInfo {
     pub name: String,
     pub platform_name: String,
+    pub device_type: DeviceType,
     pub max_work_group_size: usize,
     pub max_work_item_sizes: Vec<usize>,
     pub max_work_item_dimensions: u32,
@@ -19,6 +20,10 @@ impl DeviceInfo {
         Ok(Self {
             name: device.name()?,
             platform_name: platform.name()?,
+            device_type: match device.info(OclInfo::Type)? {
+                DeviceInfoResult::Type(dt) => dt,
+                _ => unreachable!(),
+            },
             max_work_group_size: match device.info(OclInfo::MaxWorkGroupSize)? {
                 DeviceInfoResult::MaxWorkGroupSize(size) => size,
                 _ => unreachable!(),

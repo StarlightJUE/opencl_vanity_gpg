@@ -44,9 +44,13 @@ pub struct Args {
     #[arg(short, long)]
     pub output: Option<String>,
 
-    /// Device ID to use
-    #[arg(short, long)]
-    pub device: Option<usize>,
+    /// Device ID(s) to use (comma-separated, e.g. 0,1)
+    #[arg(short, long, value_delimiter = ',')]
+    pub device: Vec<usize>,
+
+    /// Use all available OpenCL GPU devices (or all devices if no GPU is reported)
+    #[arg(long, default_value_t = false)]
+    pub all_devices: bool,
 
     /// Adjust it to maximum your device's usage
     #[arg(short, long)]
@@ -104,7 +108,8 @@ impl Default for Args {
             pattern: Some(String::from("XXXYYYZZZWWW")),
             filter: None,
             output: None,
-            device: None,
+            device: vec![],
+            all_devices: false,
             thread: None,
             iteration: 512,
             timeout: None,
