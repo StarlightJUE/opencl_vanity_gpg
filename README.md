@@ -25,6 +25,10 @@ GitHub Actions 有自动编译好的二进制文件。
 >
 > 如果你生成了指纹以 `00000000` 结尾的私钥，由于 GnuPG 的一个 bug，它们将无法正常显示信任等级，但是仍然可以使用。相关讨论见 [Issue #5](https://github.com/TransparentLC/opencl_vanity_gpg/issues/5)。
 
+> [!TIP]
+>
+> 这个 fork 顺手优化了一波性能：把 `shader.cl` 的 SHA-1 改成了 16 个标量寄存器滚动计算并复用 OpenCL buffer / kernel，同时搜主密钥时不再每轮白造子密钥和自签名（等撞中了再补），卡近一两年的短时间窗跑起来顺畅不少。
+
 # 使用方法
 
 ```console
@@ -117,6 +121,13 @@ xsCkD3wdoVaA7t/BAQCvPyuVmtJN4M8gsYNRZYEfLwb1BIckohZv+svENGSqAw==
 [2025-01-08T19:00:26Z INFO  opencl_vanity_gpg] Hashed: 536.87M (512.00x) Time: 1.53s Speed: 351.76M hash/s
 ```
 
+不想让密钥创建时间穿越回十几年前的话，可以加 `--max-time-range` 配合 `-i` 卡在最近一两年内（默认线程数是 `1048576`，`-i 64` 刚好覆盖 2 年）：
+
+```console
+$ cargo build --release
+$ ./target/release/opencl_vanity_gpg -c ed25519 -u "你的名字 <你的邮箱>" -p 114514191 --max-time-range 63072000 -i 64 -o ./out --oneshot --no-secret-key-logging
+```
+
 一个 Curve25519 的密钥由用来签名和认证的 Ed25519 主密钥和用来加密的 Cv25519 子密钥组成。VanityGPG [只能生成主密钥为“靓号”的密钥](https://github.com/RedL0tus/VanityGPG/issues/5)，而这个项目也可以生成子密钥为“靓号”的密钥（只需要添加参数 `-c cv25519` 即可）。对于其他 NISP P-\*\*\* 的椭圆曲线的密钥也是类似的。
 
 # 性能对比
@@ -134,6 +145,7 @@ xsCkD3wdoVaA7t/BAQCvPyuVmtJN4M8gsYNRZYEfLwb1BIckohZv+svENGSqAw==
 | 这个项目 | GPU | 32b | RTX 4090 <br> Ubuntu 22.04 |
 | 这个项目 | GPU | 240m | RTX 4090 <br> Ubuntu 22.04 rsa4096 |
 | 这个项目 | GPU | 42b | RTX 5090 <br> Windows 11 |
+| 这个项目（fork 优化版） | GPU | 7.1b | RTX 4060 Ti <br> PikaOS 4 <br> ed25519 / 2 年时间窗 |
 | 这个项目 | GPU | 380m | Apple M1 Pro |
 | 这个项目 | GPU | 1.6b | Apple M4 Pro |
 
