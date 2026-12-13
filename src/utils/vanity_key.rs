@@ -72,84 +72,104 @@ fn build_secret_key_hashdata(secret_key: impl SecretKeyTrait) -> Vec<u8> {
     )
 }
 
-fn primary_key_type(cipher_suite: CipherSuite) -> Option<KeyType> {
+fn cipher_suite_spec(cipher_suite: CipherSuite) -> (KeyType, Option<KeyType>, bool) {
     match cipher_suite {
-        CipherSuite::Ed25519 => Some(KeyType::EdDSALegacy),
-        CipherSuite::EcdsaP256 => Some(KeyType::ECDSA(ECCCurve::P256)),
-        CipherSuite::EcdsaP384 => Some(KeyType::ECDSA(ECCCurve::P384)),
-        CipherSuite::EcdsaP521 => Some(KeyType::ECDSA(ECCCurve::P521)),
-        CipherSuite::RSA2048 => Some(KeyType::Rsa(2048)),
-        CipherSuite::RSA3072 => Some(KeyType::Rsa(3072)),
-        CipherSuite::RSA4096 => Some(KeyType::Rsa(4096)),
-        CipherSuite::Cv25519
-        | CipherSuite::EcdhP256
-        | CipherSuite::EcdhP384
-        | CipherSuite::EcdhP521 => None,
+        CipherSuite::Ed25519 => (KeyType::EdDSALegacy, Some(KeyType::ECDH(ECCCurve::Curve25519)), false),
+        CipherSuite::Cv25519 => (KeyType::EdDSALegacy, Some(KeyType::ECDH(ECCCurve::Curve25519)), true),
+        CipherSuite::EcdsaP256 => (KeyType::ECDSA(ECCCurve::P256), Some(KeyType::ECDH(ECCCurve::P256)), false),
+        CipherSuite::EcdhP256 => (KeyType::ECDSA(ECCCurve::P256), Some(KeyType::ECDH(ECCCurve::P256)), true),
+        CipherSuite::EcdsaP384 => (KeyType::ECDSA(ECCCurve::P384), Some(KeyType::ECDH(ECCCurve::P384)), false),
+        CipherSuite::EcdhP384 => (KeyType::ECDSA(ECCCurve::P384), Some(KeyType::ECDH(ECCCurve::P384)), true),
+        CipherSuite::EcdsaP521 => (KeyType::ECDSA(ECCCurve::P521), Some(KeyType::ECDH(ECCCurve::P521)), false),
+        CipherSuite::EcdhP521 => (KeyType::ECDSA(ECCCurve::P521), Some(KeyType::ECDH(ECCCurve::P521)), true),
+        CipherSuite::RSA2048 => (KeyType::Rsa(2048), None, false),
+        CipherSuite::RSA3072 => (KeyType::Rsa(3072), None, false),
+        CipherSuite::RSA4096 => (KeyType::Rsa(4096), None, false),
     }
 }
 
-fn encryption_subkey_type(cipher_suite: CipherSuite) -> Option<KeyType> {
-    match cipher_suite {
-        CipherSuite::Ed25519 | CipherSuite::Cv25519 => Some(KeyType::ECDH(ECCCurve::Curve25519)),
-        CipherSuite::EcdsaP256 | CipherSuite::EcdhP256 => Some(KeyType::ECDH(ECCCurve::P256)),
-        CipherSuite::EcdsaP384 | CipherSuite::EcdhP384 => Some(KeyType::ECDH(ECCCurve::P384)),
-        CipherSuite::EcdsaP521 | CipherSuite::EcdhP521 => Some(KeyType::ECDH(ECCCurve::P521)),
-        CipherSuite::RSA2048 | CipherSuite::RSA3072 | CipherSuite::RSA4096 => None,
-    }
-}
-
-pub struct PrimaryCandidate {
+/// Candidate held in memory while GPU searches timestamps.
+/// Defers companion key generation and OpenPGP self-signing until a match is found.
+pub struct VanityCandidate {
     pub cipher_suite: CipherSuite,
     pub user_id: String,
-    pub key_type: KeyType,
+    pub target_key_type: KeyType,
+    pub is_subkey_target: bool,
     pub created_at: u32,
     pub public_params: PublicParams,
     pub secret_params: SecretParams,
 }
 
-impl PrimaryCandidate {
-    fn new(
+impl VanityCandidate {
+    pub fn new(
         cipher_suite: CipherSuite,
         user_id: String,
         created_at: u32,
         mut rng: impl Rng + CryptoRng,
     ) -> Self {
-        let key_type = primary_key_type(cipher_suite)
-            .expect("PrimaryCandidate only supports primary-key cipher suites");
-        let (public_params, secret_params) = key_type.generate(&mut rng).unwrap();
+        let (primary_type, subkey_type_opt, is_subkey_target) = cipher_suite_spec(cipher_suite);
+        let target_key_type = if is_subkey_target {
+            subkey_type_opt.expect("Subkey target suite must have a subkey type")
+        } else {
+            primary_type
+        };
+        let (public_params, secret_params) = target_key_type.generate(&mut rng).unwrap();
         Self {
             cipher_suite,
             user_id,
-            key_type,
+            target_key_type,
+            is_subkey_target,
             created_at,
             public_params,
             secret_params,
         }
     }
 
-    fn hashdata(&self) -> Vec<u8> {
+    pub fn hashdata(&self) -> Vec<u8> {
         build_v4_hashdata(
             self.created_at,
-            self.key_type.to_alg(),
+            self.target_key_type.to_alg(),
             &self.public_params,
         )
     }
 
-    fn finalize(self, timestamp: u32, mut rng: impl Rng + CryptoRng) -> VanitySecretKey {
+    pub fn finalize(self, timestamp: u32, mut rng: impl Rng + CryptoRng) -> VanitySecretKey {
         let dt = DateTime::<Utc>::from_timestamp(timestamp as i64, 0)
             .expect("Invalid OpenPGP v4 timestamp");
+
+        let (primary_type, subkey_type_opt, is_subkey_target) =
+            cipher_suite_spec(self.cipher_suite);
+
+        let (primary_pub, primary_sec, subkey_pair) = if is_subkey_target {
+            let (prim_pub, prim_sec) = primary_type.generate(&mut rng).unwrap();
+            (
+                prim_pub,
+                prim_sec,
+                Some((
+                    subkey_type_opt.unwrap(),
+                    self.public_params,
+                    self.secret_params,
+                )),
+            )
+        } else {
+            let sub_pair = subkey_type_opt.map(|sk_type| {
+                let (sub_pub, sub_sec) = sk_type.generate(&mut rng).unwrap();
+                (sk_type, sub_pub, sub_sec)
+            });
+            (self.public_params, self.secret_params, sub_pair)
+        };
 
         let primary_packet = packet::SecretKey::new(
             packet::PublicKey::new(
                 Version::default(),
                 KeyVersion::V4,
-                self.key_type.to_alg(),
+                primary_type.to_alg(),
                 dt,
                 None,
-                self.public_params,
+                primary_pub,
             )
             .unwrap(),
-            self.secret_params,
+            primary_sec,
         );
 
         let mut primary_flags = KeyFlags::default();
@@ -176,13 +196,12 @@ impl PrimaryCandidate {
         );
 
         let mut secret_subkeys = vec![];
-        if let Some(subkey_type) = encryption_subkey_type(self.cipher_suite) {
-            let (sub_pub, sub_sec) = subkey_type.generate(&mut rng).unwrap();
+        if let Some((sub_type, sub_pub, sub_sec)) = subkey_pair {
             let sub_packet = packet::SecretSubkey::new(
                 packet::PublicSubkey::new(
                     Version::default(),
                     KeyVersion::V4,
-                    subkey_type.to_alg(),
+                    sub_type.to_alg(),
                     dt,
                     None,
                     sub_pub,
@@ -204,52 +223,6 @@ impl PrimaryCandidate {
         VanitySecretKey {
             cipher_suite: self.cipher_suite,
             secret_key,
-        }
-    }
-}
-
-/// Candidate held in memory while GPU searches timestamps.
-/// Primary-key modes skip subkey generation and self-signing until a match is found.
-pub enum VanityCandidate {
-    Primary(PrimaryCandidate),
-    Full(VanitySecretKey),
-}
-
-impl VanityCandidate {
-    pub fn new(
-        cipher_suite: CipherSuite,
-        user_id: String,
-        initial_timestamp: u32,
-        mut rng: impl Rng + CryptoRng,
-    ) -> Self {
-        if primary_key_type(cipher_suite).is_some() {
-            Self::Primary(PrimaryCandidate::new(
-                cipher_suite,
-                user_id,
-                initial_timestamp,
-                rng,
-            ))
-        } else {
-            let mut key = VanitySecretKey::new(cipher_suite, user_id, &mut rng);
-            key.edit_timestamp(initial_timestamp, &mut rng);
-            Self::Full(key)
-        }
-    }
-
-    pub fn hashdata(&self) -> Vec<u8> {
-        match self {
-            Self::Primary(c) => c.hashdata(),
-            Self::Full(k) => k.hashdata(),
-        }
-    }
-
-    pub fn finalize(self, timestamp: u32, mut rng: impl Rng + CryptoRng) -> VanitySecretKey {
-        match self {
-            Self::Primary(c) => c.finalize(timestamp, rng),
-            Self::Full(mut k) => {
-                k.edit_timestamp(timestamp, &mut rng);
-                k
-            }
         }
     }
 }
@@ -509,6 +482,33 @@ mod tests {
         );
         assert_eq!(finalized.secret_key.created_at().timestamp(), hit_ts as i64);
         assert_eq!(finalized.secret_key.secret_subkeys.len(), 1);
+        assert!(finalized.to_armored_string().is_ok());
+    }
+
+    #[test]
+    fn cv25519_candidate_hashdata_matches_finalized_subkey() {
+        let mut rng = thread_rng();
+        let initial_ts = 1_790_000_000u32;
+        let hit_ts = 1_785_123_456u32;
+        let candidate = VanityCandidate::new(
+            CipherSuite::Cv25519,
+            "Test <test@example.com>".to_string(),
+            initial_ts,
+            &mut rng,
+        );
+        let mut expected_hashdata = candidate.hashdata();
+        BigEndian::write_u32(&mut expected_hashdata[4..8], hit_ts);
+
+        let finalized = candidate.finalize(hit_ts, &mut rng);
+        assert_eq!(finalized.secret_key.secret_subkeys.len(), 1);
+        assert_eq!(
+            build_secret_key_hashdata(&finalized.secret_key.secret_subkeys[0]),
+            expected_hashdata
+        );
+        assert_eq!(
+            finalized.secret_key.secret_subkeys[0].created_at().timestamp(),
+            hit_ts as i64
+        );
         assert!(finalized.to_armored_string().is_ok());
     }
 }
